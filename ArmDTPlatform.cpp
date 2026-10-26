@@ -11,13 +11,29 @@
 // The NVRAM proxy is required so the real IODTNVRAM is published before any
 // security initialization. This driver does not fabricate NVRAM or suppress
 // a missing one; absent inputs make configure() fail.
+//
+// Wall clock. As on Apple hardware, an RTC driver (an IORTC subclass) publishes
+// the "IORTC" resource and the platform expert forwards the calendar to it.
+// XNU's BCM2837 configuration does not wait for that resource before it reads
+// the calendar, so the first read waits for it here when the device tree has
+// an arm-io node named "rtc" (boot argument rtc-wait-ms, default 3000).
+// A driver that sets the boolean property "IORTCReadOnly" cannot write its
+// counter (the PMIC RTC of Qualcomm phones). The platform then keeps the wall
+// clock as counter + offset, and the kernel keeps the offset on the Data
+// volume, as Android's time_daemon keeps it under /data/vendor/time:
+// armdt_rtc_restore() takes it once the volume is mounted, and every calendar
+// set hands a changed offset to native_rtc_offset_store().
 
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/rtc/IORTCController.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSIterator.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 
 // Observation counters describe actual published nubs, not started drivers.
 extern "C" {
@@ -28,6 +44,17 @@ volatile uint32_t armdt_platform_bus_count = 0;
 volatile uint32_t armdt_platform_defaults_count = 0;
 volatile uint32_t armdt_platform_nvram_proxy = 0;
 volatile uint32_t armdt_platform_device_count = 0;
+// [0] 1 an RTC node is declared, 2 the IORTC driver was found, 3 it is read-only;
+// [1] calendar reads; [2] offset restores; [3] offsets handed to the store;
+// [4] last store result.
+volatile int32_t armdt_platform_rtc_stats[5] = {};
+// The kernel's offset store on the Data volume (kern_exec.c with the owner
+// Data mount). A static kernel link needs a definition, so this weak one
+// stands in when the kernel has no store.
+__attribute__ ((weak)) int native_rtc_offset_store (int64_t offset)
+{
+  return ENOTSUP;
+}
 }
 
 class ArmDTPlatform : public IODTPlatformExpert {
@@ -36,8 +63,9 @@ public:
   bool configure (IOService *provider) override;
   const char *deleteList (void) override;
   const char *excludeList (void) override;
-  long getGMTTimeOfDay (void) override;
-  void setGMTTimeOfDay (long secs) override;
+  void getUTCTimeOfDay (clock_sec_t *secs, clock_nsec_t *nsecs) override;
+  void setUTCTimeOfDay (clock_sec_t secs, clock_nsec_t nsecs) override;
+  int haltRestart (unsigned int type) override;
 private:
   bool hasNVRAMProxy (IOService *provider);
   bool createDeviceNubs (IOService *provider);
@@ -45,93 +73,160 @@ private:
 
 OSDefineMetaClassAndStructors (ArmDTPlatform, IODTPlatformExpert)
 
-// The calendar at boot. XNU sets it from getGMTTimeOfDay() before any process runs. The base class answers 0, so on a platform
-// without a clock driver the system started in 1970 and jumped half a century when the network time arrived. Software that keeps
-// periodic timers by the calendar then replays the whole gap: on sheng (macOS 27.3) rpcsvchost's timer loop kept a core busy for
-// minutes after every boot, and every periodic background activity was overdue at once.
-// A board's clock driver registers with armdt_platform_clock_register: a read function (seconds since 1970, 0 on success) and a
-// set function that learns the time the system sets; either may be null. Whatever the clock says, the calendar never starts before the
-// kernel it runs was built (the date in the kernel's version string, less a day for its time zone): without a clock the later
-// correction is then the time since that build, not the time since 1970.
-extern "C" {
-extern const char version[];
-volatile uint64_t armdt_platform_clock_floor = 0;   // the build date found in the version string, for the boot log
-static int (*volatile gClockRead) (uint64_t *);
-static void (*volatile gClockSet) (uint64_t);
-void
-armdt_platform_clock_register (int (*read) (uint64_t *seconds), void (*set) (uint64_t seconds))
-{
-  __atomic_store_n (&gClockSet, set, __ATOMIC_RELEASE);
-  __atomic_store_n (&gClockRead, read, __ATOMIC_RELEASE);
-}
-}
-
 namespace {
-// "Darwin Kernel Version 27.3.0: Fri Oct 30 02:01:13 PDT 2026; root:..." -> seconds since 1970 of that date, 0 if not in this form.
-uint64_t
-versionSeconds (const char *text)
+IORTC *gRTC;
+bool gRTCExpected;
+bool gRTCWaited;
+bool gRTCReadOnly;
+bool gRTCOffsetRestored;
+int64_t gRTCOffset;
+IOLock *gRTCLock;
+
+// The published IORTC driver. Only the first call may wait, and only when the
+// device tree declares an RTC; later calls return what is published.
+IORTC *rtcService (bool wait)
 {
-  static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-  const char *p = text;
-  while (*p && !(p[0] == ':' && p[1] == ' ')) ++p;
-  if (!*p) return 0;
-  p += 2;
-  while (*p && *p != ' ') ++p;                      // weekday
-  if (*p != ' ') return 0;
-  ++p;
-  unsigned month = 12;
-  for (unsigned i = 0; i < 12; ++i) {
-    if (p[0] == months[3 * i] && p[1] == months[3 * i + 1] && p[2] == months[3 * i + 2]) month = i;
+  if (gRTC != nullptr) {
+    return gRTC;
   }
-  if (month == 12 || p[3] != ' ') return 0;
-  p += 4;
-  auto number = [&p] (unsigned limit) -> unsigned {
-    unsigned value = 0, digits = 0;
-    while (*p == ' ') ++p;
-    while (*p >= '0' && *p <= '9' && digits < 4) {value = value * 10 + (unsigned) (*p - '0'); ++p; ++digits;}
-    return digits && value <= limit ? value : limit + 1;
-  };
-  const unsigned day = number (31);
-  const unsigned hour = number (23);
-  if (*p != ':') return 0;
-  ++p;
-  const unsigned minute = number (59);
-  if (*p != ':') return 0;
-  ++p;
-  const unsigned second = number (60);
-  while (*p == ' ') ++p;
-  while (*p && *p != ' ') ++p;                      // time zone name
-  const unsigned year = number (9999);
-  if (day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 || year < 2020 || year > 9999) return 0;
-  // Days since 1970-01-01 of a civil date (months counted from March).
-  const unsigned y = month < 2 ? year - 1 : year, m = month < 2 ? month + 10 : month - 2;
-  const uint64_t era = y / 400, yoe = y - era * 400, doy = (153 * m + 2) / 5 + day - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  const uint64_t days = era * 146097 + doe - 719468;
-  return days * 86400 + hour * 3600 + minute * 60 + second;
+  OSDictionary *matching = IOService::resourceMatching ("IORTC");
+  if (matching == nullptr) {
+    return nullptr;
+  }
+  IOService *resources;
+  if (wait && gRTCExpected && !gRTCWaited) {
+    uint32_t waitMs = 3000;
+    PE_parse_boot_argn ("rtc-wait-ms", &waitMs, sizeof (waitMs));
+    gRTCWaited = true;
+    resources = IOService::waitForMatchingService (matching, (uint64_t)waitMs * 1000000ull);
+  } else {
+    resources = IOService::copyMatchingService (matching);
+  }
+  matching->release ();
+  if (resources == nullptr) {
+    return nullptr;
+  }
+  IORTC *found = OSDynamicCast (IORTC, resources->getProperty ("IORTC"));
+  resources->release ();
+  if (found == nullptr) {
+    return nullptr;
+  }
+  found->retain ();
+  gRTCReadOnly = found->getProperty ("IORTCReadOnly") == kOSBooleanTrue;
+  if (!OSCompareAndSwapPtr (nullptr, found, (void * volatile *)&gRTC)) {
+    found->release ();
+  }
+  armdt_platform_rtc_stats[0] = gRTCReadOnly ? 3 : 2;
+  return gRTC;
+}
+
+// Seconds of the RTC counter itself; 0 when there is no RTC or it cannot be read.
+clock_sec_t rtcCounter (bool wait, clock_nsec_t *nsecs)
+{
+  IORTC *rtc = rtcService (wait);
+  clock_sec_t secs = 0;
+  clock_nsec_t fraction = 0;
+  if (rtc != nullptr) {
+    rtc->getUTCTimeOfDay (&secs, &fraction);
+  }
+  if (nsecs != nullptr) {
+    *nsecs = secs ? fraction : 0;
+  }
+  return secs;
 }
 }
 
-long
-ArmDTPlatform::getGMTTimeOfDay (void)
+// The statistics counters wrap by design and the offsets are checked explicitly: no sanitizer runtime calls (the
+// RELEASE fileset reference kernel of iOS 27 has no sanitizer runtime).
+__attribute__((no_sanitize("integer")))
+void ArmDTPlatform::getUTCTimeOfDay (clock_sec_t *secs, clock_nsec_t *nsecs)
 {
-  uint64_t built = versionSeconds (version);
-  if (built > 86400) built -= 86400;                // the version's time is local to where it was built
-  armdt_platform_clock_floor = built;
-  uint64_t now = 0;
-  int (*read) (uint64_t *) = __atomic_load_n (&gClockRead, __ATOMIC_ACQUIRE);
-  if (read != nullptr && read (&now) == 0 && now >= built) {
-    return (long) now;
+  *secs = 0;
+  *nsecs = 0;
+  clock_nsec_t fraction = 0;
+  clock_sec_t counter = rtcCounter (true, &fraction);
+  if (counter == 0) {
+    return;
   }
-  return (long) built;
+  armdt_platform_rtc_stats[1] = armdt_platform_rtc_stats[1] + 1;
+  int64_t wall = (int64_t)counter;
+  if (gRTCReadOnly && gRTCLock != nullptr) {
+    IOLockLock (gRTCLock);
+    // Explicit overflow checks (no sanitizer runtime call: the RELEASE fileset reference kernel has none).
+    if (__builtin_add_overflow (wall, gRTCOffset, &wall)) {
+      wall = 0;
+    }
+    IOLockUnlock (gRTCLock);
+  }
+  if (wall > 0) {
+    *secs = (clock_sec_t)wall;
+    *nsecs = fraction;
+  }
 }
 
-void
-ArmDTPlatform::setGMTTimeOfDay (long secs)
+// The statistics counters wrap by design and the offsets are checked explicitly: no sanitizer runtime calls (the
+// RELEASE fileset reference kernel of iOS 27 has no sanitizer runtime).
+__attribute__((no_sanitize("integer")))
+void ArmDTPlatform::setUTCTimeOfDay (clock_sec_t secs, clock_nsec_t nsecs)
 {
-  void (*set) (uint64_t) = __atomic_load_n (&gClockSet, __ATOMIC_ACQUIRE);
-  if (set != nullptr && secs > 0) {
-    set ((uint64_t) secs);
+  IORTC *rtc = rtcService (false);
+  if (rtc == nullptr || gRTCLock == nullptr) {
+    return;
   }
+  if (!gRTCReadOnly) {
+    rtc->setUTCTimeOfDay (secs, nsecs);
+    return;
+  }
+  clock_sec_t counter = rtcCounter (false, nullptr);
+  if (counter == 0) {
+    return;
+  }
+  // One-second resolution, as the counter has. A set within a second of the
+  // current offset (the restore below sets the calendar from it) changes
+  // nothing and writes nothing.
+  int64_t offset;
+  if (__builtin_sub_overflow ((int64_t)secs, (int64_t)counter, &offset)) {
+    return;
+  }
+  IOLockLock (gRTCLock);
+  int64_t delta;
+  bool changed = __builtin_sub_overflow (offset, gRTCOffset, &delta) || delta > 1 || delta < -1;
+  if (changed) {
+    gRTCOffset = offset;
+  }
+  bool store = changed && gRTCOffsetRestored;
+  IOLockUnlock (gRTCLock);
+  if (store) {
+    armdt_platform_rtc_stats[3] = armdt_platform_rtc_stats[3] + 1;
+    armdt_platform_rtc_stats[4] = native_rtc_offset_store (offset);
+  }
+}
+
+// The kernel calls this once the Data volume is mounted: found says whether it
+// read a saved offset. Returns 1 with the wall clock in *wall when the calendar
+// should be set from the restored offset, 0 when there is nothing to change.
+// From here on every changed offset is handed to native_rtc_offset_store().
+extern "C" int armdt_rtc_restore (int found, int64_t offset, clock_sec_t *wall)
+{
+  *wall = 0;
+  if (gRTCLock == nullptr) {
+    return 0;
+  }
+  clock_sec_t counter = rtcCounter (true, nullptr);
+  IOLockLock (gRTCLock);
+  bool apply = found && gRTCReadOnly && counter != 0;
+  if (apply) {
+    gRTCOffset = offset;
+  }
+  gRTCOffsetRestored = true;
+  IOLockUnlock (gRTCLock);
+  armdt_platform_rtc_stats[2] = armdt_platform_rtc_stats[2] + 1;
+  int64_t restored;
+  if (!apply || __builtin_add_overflow ((int64_t)counter, offset, &restored) || restored <= 0) {
+    return 0;
+  }
+  *wall = (clock_sec_t)restored;
+  return 1;
 }
 
 // Serialized empty name lists: XNU's processTopLevel() treats a null pointer
@@ -200,6 +295,29 @@ bool ArmDTPlatform::createDeviceNubs (IOService *provider)
   return true;
 }
 
+// An RTC is declared by a device-tree node named "rtc" anywhere below arm-io,
+// the generic node name the devicetree specification gives real-time clocks
+// (an SPMI PMIC's RTC sits below its arbiter and PMIC nodes).
+static bool declaresRTC (IOService *provider)
+{
+  IORegistryEntry *bus = provider->childFromPath ("arm-io", gIODTPlane);
+  if (bus == nullptr) {
+    return false;
+  }
+  IORegistryIterator *iterator = IORegistryIterator::iterateOver (bus, gIODTPlane, kIORegistryIterateRecursively);
+  bus->release ();
+  if (iterator == nullptr) {
+    return false;
+  }
+  bool found = false;
+  IORegistryEntry *entry;
+  while (!found && (entry = iterator->getNextObject ()) != nullptr) {
+    found = strcmp (entry->getName (gIODTPlane), "rtc") == 0;
+  }
+  iterator->release ();
+  return found;
+}
+
 static void platformStageReset (void)
 {
   // PSCI SYSTEM_RESET via the same SMC conduit as the entry reset probe.
@@ -209,6 +327,33 @@ static void platformStageReset (void)
   register uint64_t x3 __asm__ ("x3") = 0;
   __asm__ volatile ("smc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3) : "memory");
   for (;;) { __asm__ volatile ("wfe"); }
+}
+
+// PSCI 0.2 SYSTEM_OFF and SYSTEM_RESET over the SMC conduit platformStageReset uses. Neither returns on success; a
+// return means the call was refused, and the caller gets the generic answer.
+static uint64_t psciSystemCall (uint64_t function)
+{
+  register uint64_t x0 __asm__ ("x0") = function;
+  register uint64_t x1 __asm__ ("x1") = 0;
+  register uint64_t x2 __asm__ ("x2") = 0;
+  register uint64_t x3 __asm__ ("x3") = 0;
+  __asm__ volatile ("smc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3) : "memory");
+  return x0;
+}
+
+// Power off and restart. Without them the generic platform expert has nothing to call, the CPU idles after the shutdown
+// notifications, and PEHaltRestart's 30 s timer panics ("Halt/Restart Timed Out", asteroids T40d). Panic restarts are left
+// to the generic path, so a panic stays on screen.
+int ArmDTPlatform::haltRestart (unsigned int type)
+{
+  if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
+    uint64_t result = psciSystemCall (0x84000008);  // SYSTEM_OFF
+    IOLog ("ArmDTPlatform: PSCI SYSTEM_OFF returned %lld\n", (long long) result);
+  } else if (type == kPERestartCPU) {
+    uint64_t result = psciSystemCall (0x84000009);  // SYSTEM_RESET
+    IOLog ("ArmDTPlatform: PSCI SYSTEM_RESET returned %lld\n", (long long) result);
+  }
+  return IODTPlatformExpert::haltRestart (type);
 }
 
 bool ArmDTPlatform::configure (IOService *provider)
@@ -242,16 +387,6 @@ bool ArmDTPlatform::configure (IOService *provider)
   // invented here; failure is returned instead of replaced with a stub.
   if (!IODTPlatformExpert::configure (provider)) {
     return false;
-  }
-  // XNU's IOKitInitializeTime waits up to 30 s for the "IORTC" resource before it sets the calendar. On a platform whose device
-  // tree describes no real-time clock (/arm-io/rtc) no driver will ever publish it, and every boot stalled for nearly the whole
-  // timeout (sheng: 28 s of silence before storage starts, macOS run43/run44/run47). Such a platform says at once that there is
-  // nothing to wait for. The calendar starts from getGMTTimeOfDay() below and the time daemon sets it.
-  IORegistryEntry *rtc = provider->childFromPath ("arm-io/rtc", gIODTPlane);
-  if (rtc != nullptr) {
-    rtc->release ();
-  } else {
-    publishResource ("IORTC");
   }
   if (platformStage == 2) {
     platformStageReset ();
@@ -287,6 +422,9 @@ bool ArmDTPlatform::configure (IOService *provider)
   armdt_platform_defaults_count = defaultsCount;
   armdt_platform_nvram_proxy = 1;
   armdt_platform_configured = 1;
+  gRTCLock = IOLockAlloc ();
+  gRTCExpected = declaresRTC (provider);
+  armdt_platform_rtc_stats[0] = gRTCExpected ? 1 : 0;
   // Publish the bus child devices (interrupt controller, VirtIO MMIO, ...)
   // as real IOPlatformDevice nubs. No driver is started here.
   if (!createDeviceNubs (provider)) {
